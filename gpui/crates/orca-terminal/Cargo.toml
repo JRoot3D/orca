@@ -1,0 +1,11 @@
+[package]
+name = "orca-terminal"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+anyhow = "1.0.105"
+flume = "0.12.0"
+orca-core = { version = "0.1.0", path = "../orca-core" }
+portable-pty = "0.9.0"

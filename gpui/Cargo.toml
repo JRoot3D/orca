@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/orca-core", "crates/orca-terminal", "crates/orca-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 references libc::ENOATTR, which newer libc dropped on Linux.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
