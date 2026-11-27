@@ -5,8 +5,10 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+env_logger = { version = "0.11.12", default-features = false, features = ["auto-color", "humantime"] }
 flume = "0.12.0"
 gpui = "0.2.2"
 gpui-component = "0.5.1"
+gpui-component-assets = "0.5.1"
 orca-core = { version = "0.1.0", path = "../orca-core" }
 orca-terminal = { version = "0.1.0", path = "../orca-terminal" }

@@ -2,8 +2,21 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// A `git` command that never opens a console window on Windows (the app is a GUI process).
+fn git_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -242,7 +255,7 @@ pub fn status(path: &Path) -> Result<StatusSummary> {
 /// Diff of a file against HEAD (staged + unstaged); untracked files diff against /dev/null.
 pub fn file_diff(path: &Path, file: &ChangedFile) -> Result<String> {
     if file.status == FileStatus::Untracked {
-        let output = Command::new("git")
+        let output = git_command()
             .args(["diff", "--no-color", "--no-index", "--", null_device(), &file.path])
             .current_dir(path)
             .output()?;

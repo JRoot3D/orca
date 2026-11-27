@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, AppContext, Axis, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, AppContext, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
@@ -93,7 +94,8 @@ pub struct WorkspaceSession {
     active: usize,
     next_id: usize,
     focus: FocusHandle,
-    _subscriptions: Vec<Subscription>,
+    installed_agents: Vec<&'static AgentSpec>,
+    terminal_subscriptions: HashMap<EntityId, Subscription>,
 }
 
 impl EventEmitter<SessionEvent> for WorkspaceSession {}
@@ -110,6 +112,7 @@ impl Focusable for WorkspaceSession {
 
 impl WorkspaceSession {
     pub fn new(workspace_id: String, cwd: PathBuf, shell: String, style: TerminalStyle, cx: &mut Context<Self>) -> Self {
+        crate::modals::spawn_agent_detection(cx, |this: &mut Self, found, _| this.installed_agents = found);
         Self {
             workspace_id,
             cwd,
@@ -119,12 +122,9 @@ impl WorkspaceSession {
             active: 0,
             next_id: 0,
             focus: cx.focus_handle(),
-            _subscriptions: Vec::new(),
+            installed_agents: Vec::new(),
+            terminal_subscriptions: HashMap::new(),
         }
-    }
-
-    pub fn has_tabs(&self) -> bool {
-        !self.tabs.is_empty()
     }
 
     pub fn set_style(&mut self, style: TerminalStyle, cx: &mut Context<Self>) {
@@ -162,13 +162,13 @@ impl WorkspaceSession {
         };
         let style = self.style.clone();
         let terminal = cx.new(|cx| TerminalView::new(session, events, style, input, window, cx));
-        let sub = cx.subscribe(&terminal, |this, terminal, event, cx| match event {
+        let sub = cx.subscribe_in(&terminal, window, |this, terminal, event, window, cx| match event {
             TerminalEvent::Focused => {
                 for tab in &mut this.tabs {
                     if let TabContent::Terminal { root, focused } = &mut tab.content {
                         let mut leaves = Vec::new();
                         root.leaves(&mut leaves);
-                        if leaves.contains(&terminal) {
+                        if leaves.contains(terminal) {
                             *focused = terminal.clone();
                         }
                     }
@@ -176,9 +176,9 @@ impl WorkspaceSession {
                 cx.notify();
             }
             TerminalEvent::TitleChanged => cx.notify(),
-            TerminalEvent::Exited => this.remove_terminal(&terminal, cx),
+            TerminalEvent::Exited => this.remove_terminal(terminal, window, cx),
         });
-        self._subscriptions.push(sub);
+        self.terminal_subscriptions.insert(terminal.entity_id(), sub);
         Some(terminal)
     }
 
@@ -196,7 +196,8 @@ impl WorkspaceSession {
         cx.notify();
     }
 
-    fn remove_terminal(&mut self, terminal: &Entity<TerminalView>, cx: &mut Context<Self>) {
+    fn remove_terminal(&mut self, terminal: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_subscriptions.remove(&terminal.entity_id());
         let mut emptied = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if let TabContent::Terminal { root, focused } = &mut tab.content {
@@ -211,24 +212,40 @@ impl WorkspaceSession {
                 }
             }
         }
-        if let Some(i) = emptied {
-            self.close_tab_at(i, cx);
+        match emptied {
+            Some(i) => self.close_tab_at(i, window, cx),
+            None => self.focus_active(window, cx),
         }
         cx.notify();
     }
 
-    fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
+        let tab = self.tabs.remove(index);
+        if let TabContent::Terminal { root, .. } = &tab.content {
+            let mut leaves = Vec::new();
+            root.leaves(&mut leaves);
+            for t in leaves {
+                self.terminal_subscriptions.remove(&t.entity_id());
+            }
+        }
+        if index < self.active || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
         }
         if self.tabs.is_empty() {
             cx.emit(SessionEvent::Empty);
         }
+        self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Keeps keyboard focus inside the session after the focused pane or tab goes away.
+    fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.focused(cx).is_none() || self.focus.contains_focused(window, cx) {
+            window.focus(&self.focus_handle(cx));
+        }
     }
 
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
@@ -303,7 +320,7 @@ impl WorkspaceSession {
     fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let this = cx.entity().downgrade();
-        let installed: Vec<&'static AgentSpec> = agents::AGENTS.iter().filter(|a| agents::is_installed(a)).collect();
+        let installed = self.installed_agents.clone();
         div()
             .id("tab-bar")
             .flex()
@@ -338,9 +355,9 @@ impl WorkspaceSession {
                             .icon(IconName::Close)
                             .ghost()
                             .xsmall()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.close_tab_at(i, cx);
+                                this.close_tab_at(i, window, cx);
                             })),
                     )
             }))
@@ -405,14 +422,14 @@ impl Render for WorkspaceSession {
             .flex_col()
             .bg(t.background)
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_terminal_tab(None, None, window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_tab_at(this.active, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_tab_at(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(Axis::Horizontal, window, cx)))
             .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split(Axis::Vertical, window, cx)))
             .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| this.focus_next_pane(window, cx)))
-            .on_action(cx.listener(|this, _: &ClosePane, _, cx| {
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
                 if let Some(Tab { content: TabContent::Terminal { focused, .. }, .. }) = this.tabs.get(this.active) {
                     let f = focused.clone();
-                    this.remove_terminal(&f, cx);
+                    this.remove_terminal(&f, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {

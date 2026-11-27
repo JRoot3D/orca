@@ -110,10 +110,12 @@ impl TerminalView {
                         }
                         SessionEvent::ClipboardStore(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                         SessionEvent::Bell => {}
-                        SessionEvent::Exited => {
+                        // Both the reader (EOF) and the process waiter report exit; emit once.
+                        SessionEvent::Exited if !this.exited => {
                             this.exited = true;
                             cx.emit(TerminalEvent::Exited);
                         }
+                        SessionEvent::Exited => {}
                     }
                     cx.notify();
                 });
@@ -140,10 +142,6 @@ impl TerminalView {
         self.style = style;
         self.cell = None;
         cx.notify();
-    }
-
-    pub fn write_text(&self, text: &str) {
-        self.session.write(text.as_bytes());
     }
 
     fn base_font(&self) -> Font {
@@ -182,6 +180,9 @@ impl TerminalView {
         let base = self.base_font();
         let mut runs: Vec<PaintRun> = Vec::new();
         let mut rects: Vec<PaintRect> = Vec::new();
+        let cursor_point = content.cursor.point;
+        let cursor_shape = content.cursor.shape;
+        let block_cursor_at = (focused && cursor_shape == CursorShape::Block).then_some(cursor_point);
 
         for indexed in content.display_iter {
             let cell = &indexed.cell;
@@ -208,7 +209,8 @@ impl TerminalView {
             if cell.c == ' ' || cell.c == '\0' || cell.flags.contains(Flags::HIDDEN) {
                 continue;
             }
-            let mut color = hsla(fg);
+            let under_cursor = block_cursor_at == Some(indexed.point);
+            let mut color = if under_cursor { hsla(default_bg) } else { hsla(fg) };
             if cell.flags.contains(Flags::DIM) {
                 color.a *= 0.66;
             }
@@ -225,6 +227,7 @@ impl TerminalView {
             match runs.last_mut() {
                 // Only ASCII merges into runs; other glyphs are placed per cell so fallback fonts can't drift columns.
                 Some(r) if width == 1
+                    && !under_cursor
                     && r.row == row
                     && r.col + r.text.chars().count() == col
                     && r.font == f
@@ -241,10 +244,9 @@ impl TerminalView {
             }
         }
 
-        let cursor_point = content.cursor.point;
         let cursor_row = cursor_point.line.0 + offset;
-        let cursor = (content.cursor.shape != CursorShape::Hidden && cursor_row >= 0 && (cursor_row as usize) < term.screen_lines())
-            .then(|| (cursor_row as usize, cursor_point.column.0, content.cursor.shape, hsla(palette.cursor)));
+        let cursor = (cursor_shape != CursorShape::Hidden && cursor_row >= 0 && (cursor_row as usize) < term.screen_lines())
+            .then(|| (cursor_row as usize, cursor_point.column.0, cursor_shape, hsla(palette.cursor)));
         drop(term);
         Frame { cell: (cw, ch), font_size: px(self.style.font_size), runs, rects, cursor, focused }
     }

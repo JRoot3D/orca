@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
-use gpui::{AppContext, Context, EventEmitter, Task};
+use gpui::{AppContext, Context, EventEmitter, Subscription, Task};
 use orca_core::model::{PersistedState, Repo, Workspace, WorkspaceMeta, now_ms};
 use orca_core::settings::Settings;
 use orca_core::store::{self, Store};
@@ -22,6 +22,7 @@ pub struct AppState {
     pub creating: Option<String>,
     store: Store,
     save_task: Option<Task<()>>,
+    _quit: Subscription,
 }
 
 impl EventEmitter<AppEvent> for AppState {}
@@ -34,7 +35,15 @@ impl AppState {
         if first_run && persisted.repos.is_empty() {
             persisted.repos = store::import_electron_repos().into_iter().filter(|r| r.path.is_dir()).collect();
         }
-        let mut this = Self { persisted, workspaces_by_repo: HashMap::new(), creating: None, store, save_task: None };
+        // Covers quits that bypass the Quit action (dock/menu on macOS, OS session end).
+        let quit = cx.on_app_quit(|this: &mut Self, _| {
+            if let Err(err) = this.save_now() {
+                eprintln!("orca: saving state failed: {err:#}");
+            }
+            async {}
+        });
+        let mut this =
+            Self { persisted, workspaces_by_repo: HashMap::new(), creating: None, store, save_task: None, _quit: quit };
         this.refresh_all(cx);
         if first_run {
             this.schedule_save(cx);
@@ -105,14 +114,26 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let listed = cx
                 .background_spawn(async move {
-                    repos.iter().map(|r| (r.id.clone(), workspaces::list_workspaces(r))).collect::<HashMap<_, _>>()
+                    repos.iter().map(|r| (r.id.clone(), workspaces::try_list_workspaces(r))).collect::<Vec<_>>()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.workspaces_by_repo = listed;
+                let mut next = HashMap::new();
+                for (repo_id, result) in listed {
+                    // A transient git failure keeps the previous listing so open sessions survive.
+                    let list = match result {
+                        Ok(list) => list,
+                        Err(err) => {
+                            eprintln!("orca: listing worktrees failed: {err:#}");
+                            this.workspaces_by_repo.get(&repo_id).cloned().unwrap_or_default()
+                        }
+                    };
+                    next.insert(repo_id, list);
+                }
+                this.workspaces_by_repo = next;
                 if this.active_workspace_id().is_none_or(|id| this.workspace(id).is_none()) {
-                    let first = this.persisted.repos.first().and_then(|r| this.sorted_workspaces(&r.id).first().cloned());
-                    this.persisted.ui.active_workspace_id = first.map(|w| w.id);
+                    this.persisted.ui.active_workspace_id = this.first_workspace_id();
+                    this.schedule_save(cx);
                 }
                 cx.notify();
             });
@@ -120,24 +141,38 @@ impl AppState {
         .detach();
     }
 
+    fn first_workspace_id(&self) -> Option<String> {
+        self.persisted.repos.iter().find_map(|r| self.sorted_workspaces(&r.id).first().map(|w| w.id.clone()))
+    }
+
     pub fn add_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match workspaces::repo_from_path(&path) {
-            Ok(repo) => {
-                if self.persisted.repos.iter().any(|r| r.path == repo.path) {
-                    cx.emit(AppEvent::Error(format!("{} is already added", repo.path.display())));
-                    return;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    workspaces::repo_from_path(&path).map(|repo| {
+                        let listed = workspaces::list_workspaces(&repo);
+                        (repo, listed)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok((repo, listed)) => {
+                    if this.persisted.repos.iter().any(|r| r.path == repo.path) {
+                        cx.emit(AppEvent::Error(format!("{} is already added", repo.path.display())));
+                        return;
+                    }
+                    if let Some(first) = listed.first() {
+                        this.persisted.ui.active_workspace_id = Some(first.id.clone());
+                    }
+                    this.workspaces_by_repo.insert(repo.id.clone(), listed);
+                    this.persisted.repos.push(repo);
+                    this.schedule_save(cx);
+                    cx.notify();
                 }
-                let listed = workspaces::list_workspaces(&repo);
-                if let Some(first) = listed.first() {
-                    self.persisted.ui.active_workspace_id = Some(first.id.clone());
-                }
-                self.workspaces_by_repo.insert(repo.id.clone(), listed);
-                self.persisted.repos.push(repo);
-                self.schedule_save(cx);
-                cx.notify();
-            }
-            Err(err) => cx.emit(AppEvent::Error(err.to_string())),
-        }
+                Err(err) => cx.emit(AppEvent::Error(err.to_string())),
+            });
+        })
+        .detach();
     }
 
     /// Forgets the repo; files and worktrees on disk are untouched.
@@ -147,7 +182,7 @@ impl AppState {
         let prefix = format!("{repo_id}::");
         self.persisted.workspace_meta.retain(|k, _| !k.starts_with(&prefix));
         if self.active_workspace_id().is_some_and(|id| id.starts_with(&prefix)) {
-            self.persisted.ui.active_workspace_id = None;
+            self.persisted.ui.active_workspace_id = self.first_workspace_id();
         }
         self.schedule_save(cx);
         cx.notify();
@@ -187,14 +222,18 @@ impl AppState {
         let settings = self.persisted.settings.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { workspaces::create_worktree(&settings, &repo, &name, None).map(|c| (repo, c)) })
+                .background_spawn(async move {
+                    let created = workspaces::create_worktree(&settings, &repo, &name, None)?;
+                    let listed = workspaces::list_workspaces(&repo);
+                    Ok::<_, anyhow::Error>((repo, created, listed))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.creating = None;
                 match result {
-                    Ok((repo, created)) => {
+                    Ok((repo, created, listed)) => {
                         let id = created.workspace.id.clone();
-                        this.workspaces_by_repo.insert(repo.id.clone(), workspaces::list_workspaces(&repo));
+                        this.workspaces_by_repo.insert(repo.id.clone(), listed);
                         this.update_meta(&id, cx, |m| {
                             m.created_with_agent = agent.clone();
                             m.base_ref = Some(created.base_ref.clone());
@@ -226,7 +265,11 @@ impl AppState {
                         this.workspaces_by_repo.insert(repo_id.clone(), listed);
                         this.persisted.workspace_meta.remove(&ws_id);
                         if this.active_workspace_id() == Some(ws_id.as_str()) {
-                            this.persisted.ui.active_workspace_id = this.sorted_workspaces(&repo_id).first().map(|w| w.id.clone());
+                            this.persisted.ui.active_workspace_id = this
+                                .sorted_workspaces(&repo_id)
+                                .first()
+                                .map(|w| w.id.clone())
+                                .or_else(|| this.first_workspace_id());
                         }
                         this.schedule_save(cx);
                     }

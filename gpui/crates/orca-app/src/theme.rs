@@ -22,7 +22,6 @@ pub struct Tokens {
     pub sidebar: Rgba,
     pub sidebar_foreground: Rgba,
     pub sidebar_accent: Rgba,
-    pub sidebar_primary: Rgba,
 }
 
 pub const DARK: Tokens = Tokens {
@@ -44,7 +43,6 @@ pub const DARK: Tokens = Tokens {
     sidebar: rgb_const(0x171717),
     sidebar_foreground: rgb_const(0xf0f0f0),
     sidebar_accent: rgb_const(0x262626),
-    sidebar_primary: rgb_const(0x1447e6),
 };
 
 pub const LIGHT: Tokens = Tokens {
@@ -66,7 +64,6 @@ pub const LIGHT: Tokens = Tokens {
     sidebar: rgb_const(0xfafafa),
     sidebar_foreground: rgb_const(0x0a0a0a),
     sidebar_accent: rgb_const(0xebebeb),
-    sidebar_primary: rgb_const(0x1447e6),
 };
 
 const fn rgb_const(hex: u32) -> Rgba {

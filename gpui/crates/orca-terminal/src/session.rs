@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
@@ -39,12 +39,13 @@ pub enum SessionEvent {
     Exited,
 }
 
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+/// Bytes queued for the PTY writer thread, so a full input buffer never blocks the UI or the parser.
+type PtyInput = flume::Sender<Vec<u8>>;
 
 #[derive(Clone)]
 pub struct Listener {
     events: flume::Sender<SessionEvent>,
-    writer: SharedWriter,
+    writer: PtyInput,
 }
 
 impl EventListener for Listener {
@@ -52,7 +53,7 @@ impl EventListener for Listener {
         let mapped = match event {
             // Replies to terminal queries (DA, DSR, ...) must go straight back to the program.
             Event::PtyWrite(text) => {
-                let _ = self.writer.lock().map(|mut w| w.write_all(text.as_bytes()));
+                let _ = self.writer.send(text.into_bytes());
                 return;
             }
             Event::Title(t) => SessionEvent::Title(t),
@@ -68,9 +69,9 @@ impl EventListener for Listener {
 
 pub struct TerminalSession {
     pub term: Arc<FairMutex<Term<Listener>>>,
-    writer: SharedWriter,
+    writer: PtyInput,
     master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
     size: TerminalSize,
 }
 
@@ -87,13 +88,30 @@ impl TerminalSession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Orca");
-        let child = pty.slave.spawn_command(cmd).with_context(|| format!("spawn {shell}"))?;
+        let mut child = pty.slave.spawn_command(cmd).with_context(|| format!("spawn {shell}"))?;
         drop(pty.slave);
+        let killer = child.clone_killer();
 
-        let writer: SharedWriter = Arc::new(Mutex::new(pty.master.take_writer()?));
+        let mut pty_writer = pty.master.take_writer()?;
         let mut reader = pty.master.try_clone_reader()?;
+        let (writer, input) = flume::unbounded::<Vec<u8>>();
         let (tx, rx) = flume::unbounded();
         let listener = Listener { events: tx.clone(), writer: writer.clone() };
+
+        std::thread::Builder::new().name("orca-pty-writer".into()).spawn(move || {
+            while let Ok(bytes) = input.recv() {
+                if pty_writer.write_all(&bytes).and_then(|_| pty_writer.flush()).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+        // ConPTY never closes the output pipe when the child exits, so exit is detected by waiting on the process.
+        let exit_tx = tx.clone();
+        std::thread::Builder::new().name("orca-pty-wait".into()).spawn(move || {
+            let _ = child.wait();
+            let _ = exit_tx.send(SessionEvent::Exited);
+        })?;
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener)));
 
         let reader_term = term.clone();
@@ -115,14 +133,11 @@ impl TerminalSession {
             let _ = tx.send(SessionEvent::Exited);
         })?;
 
-        Ok((Self { term, writer, master: pty.master, child, size }, rx))
+        Ok((Self { term, writer, master: pty.master, killer, size }, rx))
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
+        let _ = self.writer.send(bytes.to_vec());
     }
 
     /// Sends text as a bracketed paste when the program enabled it.
@@ -157,10 +172,6 @@ impl TerminalSession {
         self.term.lock().scroll_display(Scroll::Bottom);
     }
 
-    pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
     /// Plain text of the visible screen, for tests and "copy screen".
     pub fn screen_text(&self) -> String {
         let term = self.term.lock();
@@ -181,7 +192,8 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // Signal only; the wait thread reaps the process so dropping never blocks the UI thread.
+        let _ = self.killer.kill();
     }
 }
 
@@ -199,6 +211,14 @@ mod tests {
         while !session.screen_text().contains("orca-ok") {
             assert!(Instant::now() < deadline, "screen was:\n{}", session.screen_text());
             let _ = rx.recv_timeout(Duration::from_millis(100));
+        }
+        session.write(b"exit\r");
+        loop {
+            match rx.recv_deadline(deadline) {
+                Ok(SessionEvent::Exited) => break,
+                Ok(_) => {}
+                Err(err) => panic!("no Exited after the shell quit: {err}"),
+            }
         }
     }
 }

@@ -27,10 +27,11 @@ pub fn encode_key(key: &str, key_char: Option<&str>, mods: Mods, app_cursor: boo
         }
     };
     let bytes = match key {
-        "enter" => if mods.alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() },
+        // Shift+Enter as ESC CR is what agent TUIs (Claude Code, Codex) read as "insert newline".
+        "enter" => if mods.alt || mods.shift { b"\x1b\r".to_vec() } else { b"\r".to_vec() },
         "tab" => if mods.shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() },
         "backspace" => match (mods.ctrl, mods.alt) {
-            (true, _) => vec![0x08],
+            (true, _) => vec![0x17],
             (_, true) => b"\x1b\x7f".to_vec(),
             _ => vec![0x7f],
         },
@@ -102,5 +103,6 @@ mod tests {
         assert_eq!(encode_key("left", None, ctrl, true), Some(b"\x1b[1;5D".to_vec()));
         assert_eq!(encode_key("a", Some("A"), Mods { shift: true, ..Mods::default() }, false), Some(b"A".to_vec()));
         assert_eq!(encode_key("shift", None, Mods::default(), false), None);
+        assert_eq!(encode_key("enter", None, Mods { shift: true, ..Mods::default() }, false), Some(b"\x1b\r".to_vec()));
     }
 }

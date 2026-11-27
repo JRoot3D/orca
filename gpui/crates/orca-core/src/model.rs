@@ -52,8 +52,11 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// On Windows, git reports `C:/x` while joined paths are `C:\x`; normalize so both map to one id.
     pub fn make_id(repo_id: &str, path: &std::path::Path) -> String {
-        format!("{repo_id}::{}", path.display())
+        let path = path.display().to_string();
+        let path = if cfg!(windows) { path.replace('\\', "/") } else { path };
+        format!("{repo_id}::{path}")
     }
 
     pub fn label(&self, meta: Option<&WorkspaceMeta>) -> String {

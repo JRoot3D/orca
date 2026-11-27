@@ -28,18 +28,24 @@ pub fn repo_from_path(path: &Path) -> Result<Repo> {
 
 /// Git repos expand to all their worktrees (main first); folder repos are a single workspace.
 pub fn list_workspaces(repo: &Repo) -> Vec<Workspace> {
+    try_list_workspaces(repo).unwrap_or_else(|err| {
+        eprintln!("orca: listing worktrees of {} failed: {err}", repo.path.display());
+        Vec::new()
+    })
+}
+
+pub fn try_list_workspaces(repo: &Repo) -> Result<Vec<Workspace>> {
     if repo.kind == RepoKind::Folder {
-        return vec![Workspace {
+        return Ok(vec![Workspace {
             id: Workspace::make_id(&repo.id, &repo.path),
             repo_id: repo.id.clone(),
             path: repo.path.clone(),
             branch: None,
             is_main: true,
             kind: RepoKind::Folder,
-        }];
+        }]);
     }
-    match git::list_worktrees(&repo.path) {
-        Ok(entries) => entries
+    Ok(git::list_worktrees(&repo.path)?
             .into_iter()
             .filter(|e| !e.is_bare)
             .map(|e| Workspace {
@@ -50,12 +56,7 @@ pub fn list_workspaces(repo: &Repo) -> Vec<Workspace> {
                 is_main: e.is_main,
                 kind: RepoKind::Git,
             })
-            .collect(),
-        Err(err) => {
-            eprintln!("orca: listing worktrees of {} failed: {err}", repo.path.display());
-            Vec::new()
-        }
-    }
+            .collect())
 }
 
 pub struct CreatedWorkspace {

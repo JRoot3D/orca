@@ -25,7 +25,15 @@ actions!(terminal, [Copy, Paste, SendTab, SendBackTab, ClearScrollback]);
 
 /// macOS uses cmd; elsewhere ctrl-shift so plain ctrl keys reach the terminal.
 fn primary(keys: &str) -> String {
-    if cfg!(target_os = "macos") { format!("cmd-{keys}") } else { format!("ctrl-shift-{keys}") }
+    if cfg!(target_os = "macos") {
+        return format!("cmd-{keys}");
+    }
+    // Shifted punctuation arrives as its shifted character, so bind that instead of shift-<key>.
+    match keys {
+        "," => "ctrl-<".into(),
+        "]" => "ctrl-}".into(),
+        _ => format!("ctrl-shift-{keys}"),
+    }
 }
 
 pub fn bind(cx: &mut App) {

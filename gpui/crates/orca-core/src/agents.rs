@@ -82,7 +82,8 @@ pub fn launch_line(spec: &AgentSpec, prompt: Option<&str>) -> String {
 
 pub fn shell_quote(s: &str) -> String {
     if cfg!(windows) {
-        format!("\"{}\"", s.replace('"', "\\\""))
+        // PowerShell (the default Windows shell) treats single quotes literally and escapes ' as ''.
+        format!("'{}'", s.replace('\'', "''"))
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
